@@ -148,6 +148,29 @@ nethealth monitor ping --targets 1.1.1.1,google.com --interval 1 --duration 300
 
 Logs per-target to `nethealth-logs/`. Ctrl-C for a clean summary.
 
+### Dropout monitor (which hop failed?)
+
+```bash
+nethealth monitor dropouts --hop router=192.168.1.1          # gateway + router + 1.1.1.1 + 8.8.8.8, every 1 s
+nethealth monitor dropouts-report --since 11:30 --until 12:30  # loss/latency per hop + every DROP/SLOW
+```
+
+Pings each hop once a second and logs a `DROP` (2 s+ with no reply) or `SLOW` (>300 ms) event per hop to
+`~/.nethealth/dropouts/` (`pings.csv`, `events.jsonl`). The report's verdict names the layer: drops that hit the
+gateway are local Wi-Fi/LAN; drops only further out are the router, WAN or ISP.
+
+### Starlink dish
+
+```bash
+pip install "nethealth[starlink]"
+nethealth starlink                 # status, the dish's own outage log, drop runs in the last ~15 min
+nethealth starlink --poll 600      # save a dump every 10 min to ~/.nethealth/starlink/
+```
+
+Reads the dish's local gRPC API (`192.168.100.1:9200`, reachable from anything on the Starlink LAN). The event log
+says *why* each outage happened (`HIGH_DOWNLINK_PACKET_LOSS`, `OUTAGE_NO_PINGS`, obstruction, reboot). Current firmware
+keeps only ~15 min of per-second samples, so use `--poll` to cover a longer window.
+
 ### Report
 
 ```bash
@@ -233,7 +256,7 @@ run against an isolated tmp directory via the `isolated_config` fixture in
 ```
 nethealth/
 ├── nethealth/
-│   ├── checks/         # dns, ping, http, port, ssl, security, traceroute, speed, wifi, gateway, public_ip, ping_monitor, packet_sniffer
+│   ├── checks/         # dns, ping, http, port, ssl, security, traceroute, speed, wifi, gateway, public_ip, ping_monitor, dropouts, starlink, packet_sniffer
 │   ├── cli.py          # Click entry point
 │   ├── tui.py          # Textual TUI
 │   ├── config.py       # ~/.nethealth/config.toml load/save

@@ -438,6 +438,164 @@ def monitor_ping_cmd(targets, interval, duration, log_dir):
         console.print("\n[yellow]🛑 Session ended early by user.[/yellow]")
 
 
+DEFAULT_DROPOUT_DIR = os.path.join(os.path.expanduser("~"), ".nethealth", "dropouts")
+
+
+def _parse_clock(value: str | None) -> datetime | None:
+    """Accept HH:MM (today) or a full ISO timestamp."""
+    if not value:
+        return None
+    try:
+        if len(value) <= 5 and ":" in value:
+            hh, mm = value.split(":")
+            return datetime.now().astimezone().replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+        dt = datetime.fromisoformat(value)
+        return dt if dt.tzinfo else dt.astimezone()
+    except ValueError as exc:
+        raise click.BadParameter(f"expected HH:MM or ISO time, got {value!r}") from exc
+
+
+@monitor.command("dropouts")
+@click.option("--hop", "hops", multiple=True, metavar="NAME=HOST",
+              help="Extra hop after the gateway, e.g. --hop router=192.168.1.1 (repeatable)")
+@click.option("--no-anchors", is_flag=True, help="Don't add 1.1.1.1 / 8.8.8.8")
+@click.option("--interval", default=1.0, show_default=True, type=float, help="Seconds between ping rounds")
+@click.option("--duration", default=None, type=int, help="Stop after N seconds (default: run until Ctrl-C)")
+@click.option("--min-drop", default=2.0, show_default=True, type=float, help="Seconds of no reply that count as a DROP")
+@click.option("--slow-ms", default=300.0, show_default=True, type=float, help="RTT that counts as SLOW")
+@click.option("--out", "out_dir", default=DEFAULT_DROPOUT_DIR, show_default=True, help="Directory for pings.csv / events.jsonl")
+def monitor_dropouts_cmd(hops, no_anchors, interval, duration, min_drop, slow_ms, out_dir):
+    """Ping every hop each second and log DROP/SLOW events per hop.
+
+    Run it through the bad patch, then `nethealth monitor dropouts-report`
+    tells you whether drops start at the gateway (local Wi-Fi/LAN) or only
+    further out (router/ISP)."""
+    from nethealth.checks.dropouts import build_hops, monitor_dropouts
+
+    hop_map = build_hops(list(hops), anchors=not no_anchors)
+    if not hop_map:
+        raise click.UsageError("No hops: no default gateway found and none given with --hop.")
+    console.print("📡 [bold]Dropout monitor[/bold] — Ctrl-C to stop")
+    for name, host in hop_map.items():
+        console.print(f"  {name:12} [cyan]{host}[/cyan]")
+    console.print(f"  Logging to [dim]{out_dir}/[/dim]\n")
+
+    def show(e):
+        if e["kind"] == "DROP":
+            console.print(f"[red]DROP[/red] {e['time']}  {e['hop']} ({e['host']})  {e['duration_s']}s")
+        else:
+            console.print(f"[yellow]SLOW[/yellow] {e['time']}  {e['hop']}  {e['ms']} ms")
+
+    n = monitor_dropouts(hop_map, out_dir, interval=interval, duration=duration,
+                         min_drop_s=min_drop, slow_ms=slow_ms, on_event=show)
+    console.print(f"\n{n} event(s) logged. Summary: [bold]nethealth monitor dropouts-report --out {out_dir}[/bold]")
+
+
+@monitor.command("dropouts-report")
+@click.option("--out", "out_dir", default=DEFAULT_DROPOUT_DIR, show_default=True, help="Directory written by `monitor dropouts`")
+@click.option("--since", default=None, metavar="HH:MM|ISO", help="Window start (HH:MM = today)")
+@click.option("--until", default=None, metavar="HH:MM|ISO", help="Window end")
+@click.option("--json", "output_json", is_flag=True, help="Output raw JSON")
+def dropouts_report_cmd(out_dir, since, until, output_json):
+    """Per-hop loss/latency and dropout events, optionally for a time window."""
+    from nethealth.checks.dropouts import summarise
+
+    s = summarise(out_dir, _parse_clock(since), _parse_clock(until))
+    if output_json:
+        click.echo(json.dumps(s, indent=2))
+        return
+    if not s["hops"]:
+        console.print(f"[yellow]No samples in {out_dir} for that window.[/yellow]")
+        return
+    table = Table(title=f"Dropouts {s['from']} → {s['to']}", box=box.SIMPLE)
+    for col in ("Hop", "Host", "Sent", "Loss %", "Median ms", "p95 ms", "Max ms"):
+        table.add_column(col)
+    for hop, h in s["hops"].items():
+        loss_style = "green" if h["loss_pct"] == 0 else ("yellow" if h["loss_pct"] < 1 else "red")
+        table.add_row(hop, h["host"], str(h["sent"]), f"[{loss_style}]{h['loss_pct']}[/{loss_style}]",
+                      *(str(h[k]) if h[k] is not None else "-" for k in ("median_ms", "p95_ms", "max_ms")))
+    console.print(table)
+    drops = [e for e in s["events"] if e["kind"] == "DROP"]
+    slows = [e for e in s["events"] if e["kind"] == "SLOW"]
+    console.print(f"[bold]Verdict:[/bold] {s['verdict']}  ({len(drops)} drop, {len(slows)} slow events)")
+    for e in drops:
+        tag = " (ongoing at stop)" if e.get("ongoing") else ""
+        console.print(f"  [red]DROP[/red] {e['time']}  {e['hop']:12} {e['duration_s']}s{tag}")
+
+
+# ---------------------------------------------------------------------------
+# starlink
+# ---------------------------------------------------------------------------
+
+@cli.command()
+@click.option("--dish", default="192.168.100.1:9200", show_default=True, help="Dish gRPC address")
+@click.option("--poll", default=None, type=int, metavar="SECONDS",
+              help="Keep running and save a dump every N seconds (the dish only keeps ~15 min of per-second data)")
+@click.option("--out", "out_dir", default=os.path.join(os.path.expanduser("~"), ".nethealth", "starlink"),
+              show_default=True, help="Where --poll / --save write dish-*.json")
+@click.option("--save", is_flag=True, help="Save this one dump to --out as well")
+@click.option("--json", "output_json", is_flag=True, help="Output raw JSON summary")
+def starlink(dish, poll, out_dir, save, output_json):
+    """Starlink dish status, outage log and recent drop runs (needs nethealth[starlink])."""
+    from nethealth.checks import starlink as sl
+
+    host, _, port = dish.partition(":")
+    try:
+        import starlink_grpc  # noqa: F401
+    except ImportError:
+        raise click.ClickException("starlink-grpc-core not installed: pip install 'nethealth[starlink]'")
+
+    if poll:
+        console.print(f"🛰  Polling dish every {poll}s → [dim]{out_dir}/[/dim]  (Ctrl-C to stop)")
+        try:
+            while True:
+                if sl.reachable(host, int(port or 9200)):
+                    try:
+                        path = sl.save_dump(sl.fetch(dish), out_dir)
+                        console.print(f"  {datetime.now():%H:%M:%S} saved {path.name}")
+                    except Exception as exc:  # dish hiccup: log and keep polling
+                        console.print(f"  {datetime.now():%H:%M:%S} [red]error[/red] {exc}")
+                else:
+                    console.print(f"  {datetime.now():%H:%M:%S} [dim]dish not reachable[/dim]")
+                time.sleep(poll)
+        except KeyboardInterrupt:
+            return
+
+    if not sl.reachable(host, int(port or 9200)):
+        raise click.ClickException(f"Dish not reachable at {dish} (are you on the Starlink network?)")
+    dump = sl.fetch(dish)
+    if save:
+        sl.save_dump(dump, out_dir)
+    h, cap = dump["history"], dump["captured_epoch"]
+    summary = {
+        "status": sl.summarise_status(dump["status"]),
+        "events": sl.decode_events(h),
+        "outages": sl.decode_outages(h),
+        "drop_runs": sl.drop_runs(h, cap),
+        "samples": dict(zip(("from", "to", "seconds"), sl.sample_window(h, cap))),
+    }
+    if output_json:
+        click.echo(json.dumps(summary, indent=2))
+        return
+    st = summary["status"]
+    console.print(f"\n🛰  [bold]Starlink dish[/bold] {st['hardware']} · fw {st['software']}")
+    console.print(f"  Uptime {fmt_duration(st['uptime_s'])} · latency {st['pop_ping_latency_ms']} ms · "
+                  f"obstructed {100 * st['fraction_obstructed']:.2f}% · alerts: {', '.join(st['alerts']) or 'none'}")
+    console.print(f"  Plan {st['class_of_service']} · restriction {st['bandwidth_restricted']} · {st['disablement']}")
+    if summary["events"]:
+        table = Table(title="Dish event log", box=box.SIMPLE)
+        for col in ("Start", "Seconds", "Reason"):
+            table.add_column(col)
+        for e in summary["events"]:
+            table.add_row(e["time"], str(e["duration_s"]), e["reason"])
+        console.print(table)
+    smp = summary["samples"]
+    console.print(f"  Per-second samples {smp['from']} → {smp['to']}: "
+                  f"{len(summary['drop_runs'])} drop run(s) ≥2 s")
+    for r in summary["drop_runs"]:
+        console.print(f"    [red]{r['time']}[/red] {r['duration_s']}s")
+
+
 @monitor.command("http")
 @click.argument("targets", nargs=-1, required=True, metavar="TARGET...")
 @click.option("--interval", default=30, show_default=True, type=int, help="Seconds between checks")
