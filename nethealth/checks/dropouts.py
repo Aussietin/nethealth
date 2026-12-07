@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import re
+import statistics
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from nethealth.checks.gateway import _default_gateway_linux
@@ -173,8 +175,9 @@ def summarise(out_dir: str | Path, since: datetime | None = None, until: datetim
         hops[hop] = {
             "host": s["host"], "sent": s["sent"],
             "loss_pct": round(100 * (s["sent"] - len(lat)) / s["sent"], 2) if s["sent"] else 0.0,
-            "median_ms": lat[len(lat) // 2] if lat else None,
-            "p95_ms": lat[max(0, int(len(lat) * 0.95) - 1)] if lat else None,
+            "median_ms": statistics.median(lat) if lat else None,
+            # nearest-rank percentile
+            "p95_ms": lat[math.ceil(0.95 * len(lat)) - 1] if lat else None,
             "max_ms": lat[-1] if lat else None,
         }
     events = []
@@ -184,8 +187,10 @@ def summarise(out_dir: str | Path, since: datetime | None = None, until: datetim
             if not line.strip():
                 continue
             e = json.loads(line)
-            t = _parse_time(e["time"])
-            if (since and t < since) or (until and t > until):
+            start = _parse_time(e["time"])
+            end = start + timedelta(seconds=e.get("duration_s", 0))
+            # keep anything that overlaps the window, not just what starts in it
+            if (since and end < since) or (until and start > until):
                 continue
             events.append(e)
     return {"from": first.isoformat(timespec="seconds") if first else None,
@@ -199,14 +204,20 @@ def verdict(hop_order: list[str], events: list[dict]) -> str:
     drops = [e for e in events if e["kind"] == "DROP"]
     if not drops:
         return "no dropouts"
-    first_hop = hop_order[0] if hop_order else None
+    if "gateway" not in hop_order:
+        return f"{len(drops)} drop(s); no gateway hop monitored, so local vs upstream can't be told apart"
+    first_hop = "gateway"
+
+    def span(e):
+        s = _parse_time(e["time"]).timestamp()
+        return s, s + e["duration_s"]
+
     local_drops = [e for e in drops if e["hop"] == first_hop]
-    windows = [(_parse_time(e["time"]).timestamp() - 2, _parse_time(e["time"]).timestamp() + e["duration_s"] + 2)
-               for e in local_drops]
-    # An upstream hop always drops along with the first hop, so only count
-    # upstream drops that don't overlap a local one.
+    windows = [(s - 2, t + 2) for s, t in map(span, local_drops)]
+    # An upstream hop always drops along with the gateway, so an upstream drop
+    # only counts if it isn't wholly inside a gateway drop.
     upstream = sum(1 for e in drops if e["hop"] != first_hop
-                   and not any(a <= _parse_time(e["time"]).timestamp() <= b for a, b in windows))
+                   and not any(a <= span(e)[0] and span(e)[1] <= b for a, b in windows))
     local = len(local_drops)
     if local and not upstream:
         return f"{local} drop(s), all at {first_hop}: local network/Wi-Fi"

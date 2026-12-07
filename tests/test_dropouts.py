@@ -110,6 +110,28 @@ def test_verdict_local_drop_absorbs_simultaneous_upstream_drops():
         "1 drop(s), all at gateway: local network/Wi-Fi"
 
 
+def test_verdict_long_upstream_drop_not_hidden_by_short_gateway_drop():
+    events = [_drop(0, "gateway", 2), _drop(0, "cloudflare", 120)]
+    assert "1 upstream" in dm.verdict(["gateway", "cloudflare"], events)
+
+
+def test_verdict_without_gateway_does_not_blame_local():
+    v = dm.verdict(["cloudflare", "google"], [_drop(0, "cloudflare", 5), _drop(0, "google", 5)])
+    assert "can't be told apart" in v and "local network" not in v
+
+
+def test_summarise_keeps_drop_that_started_before_window(tmp_path):
+    _write_run(tmp_path, [(60, "gateway", "g", 2.0)], [_drop(0, "cloudflare", 300)])
+    s = dm.summarise(tmp_path, since=_t(60), until=_t(120))
+    assert len(s["events"]) == 1
+
+
+def test_summarise_median_and_p95_small_even_sets(tmp_path):
+    _write_run(tmp_path, [(0, "gateway", "g", 2.0), (1, "gateway", "g", 4.0)], [])
+    h = dm.summarise(tmp_path)["hops"]["gateway"]
+    assert h["median_ms"] == 3.0 and h["p95_ms"] == 4.0
+
+
 def test_verdict_none():
     assert dm.verdict(["gateway"], []) == "no dropouts"
 
