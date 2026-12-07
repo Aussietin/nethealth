@@ -17,6 +17,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+starlink = [
+    "starlink-grpc-core",
+]
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.24",
