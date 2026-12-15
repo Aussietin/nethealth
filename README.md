@@ -40,7 +40,7 @@ Then add to `~/.zshrc`:
 
 ```bash
 # nethealth CLI
-export PATH="/home/austin/dev/projects/nethealth/.venv/bin:$PATH"
+export PATH="$HOME/path/to/nethealth/.venv/bin:$PATH"   # wherever you cloned it
 
 # shell completion
 eval "$(env _NETHEALTH_COMPLETE=zsh_source nethealth)"
